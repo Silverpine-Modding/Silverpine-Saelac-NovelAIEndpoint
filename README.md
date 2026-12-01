@@ -4,7 +4,7 @@ Silverpine BepInEx mod that adds NovelAI as a hosted text-generation endpoint, i
 
 Created by **Saelac and ChatGPT**.
 
-**Current version:** 1.2.14
+**Current version:** 1.2.16
 
 ## Emotion metadata
 
@@ -16,13 +16,17 @@ Old saved memories are not rewritten on disk. Their emotion labels are stripped 
 
 ## Dialogue turn guidance
 
-The plugin snapshots the active NPC and the game's current multi-dialogue participant list before a request enters the queue. It repeats that conversation roster and turn instructions at the generation point. NPCs mentioned only in profiles, memories, relationships or nearby scenery are not added to the roster.
+Version 1.2.16 uses the closing cue from the six-character Xialong comparison. It asks the NPC to react to the player's latest action and give the player a chance to answer an outstanding warning or question.
+
+The plugin snapshots the active NPC and the game's current multi-dialogue participant list before a request enters the queue. The roster and roleplay rules go in Silverpine's existing opening system message, before “Begin dialog.” Its existing final user turn gets a short parenthetical cue to make one immediate response. Dialogue history, the game's own word guidance, and exact assistant prefills retain their positions. NPCs mentioned only in profiles, memories, relationships or nearby scenery are not added to the roster.
 
 Version 1.2.14 promotes the latest tested generation-boundary wording: other participants are not speakers for the generated turn, speech belongs to the active NPC regardless of the most recently narrated actor, and nonverbal reactions are optional. The prompt says these are generation rules, not events to enforce through in-world interruptions. Its short example uses actual participant names and no fictional test-character occupations or shop facts; solo conversations do not gain an invented example participant. There is no instruction to physically return attention to the active NPC. Live synthetic testing was mixed (including ambiguous speaker switches and one compliance-narration leak); this is an in-game trial, not a proven fix.
 
 Only the active NPC may speak during their turn. Other NPCs actually in the conversation may make brief, observable, nonverbal reactions only, within paired single asterisks. Consecutive actions and permitted reactions may share a single narration span, such as `*Kay waits for your reply. Mira nods.*` when Kay is active and Mira is a participant. A sentence boundary or change of described actor does not require closing and reopening the span. Close narration before spoken dialogue or the end of the reply; reopen it when narration resumes. An opening action still needs its opening asterisk. Instructions prohibit writing, quoting or paraphrasing another NPC's speech, including inside narration. They also discourage inventing absent participants or another NPC's independent turn and leave the player's actions and decisions to the player. This is prompt guidance, not a guarantee against invented details or participant mistakes.
 
-There are **no actor or action-format quality checks and no retries for those issues**. Nonempty replies pass through ordinary text cleanup. A genuinely empty result after metadata/role-stop/cleanup removal gets one paced retry, then an error if still empty. API error handling and the game's ordinary expression/action/next-speaker questions are unchanged. Request delay and sampling settings are unchanged.
+Each request from the game sends at most one generation POST. Empty or damaged streams and HTTP errors surface immediately. Silverpine still decides when to regenerate an NPC turn or ask separate gameplay questions. Each HTTP call observes the configured cooldown, and rate limits defer the next queued call. A chat HTTP 405 selects text for subsequent calls in that session. Other request errors leave routing alone.
+
+Overheard-conversation summaries use the game's one-sentence stops even after Silverpine trims the assistant prefill. NPC dialogue keeps its existing token budget. The optional `Dialogue Frequency Penalty` applies to NPC dialogue only and defaults to zero (omit the parameter). It targets repeated wording. The key editor switches change handlers with the selected provider so only that provider receives the edit.
 
 Speaker-label, leading dash/empty-star cleanup and role/stop boundaries remain. Valid single action markers are preserved, including immediately after the active character's speaker label. No first-meeting/odd-asterisk guessing is performed. Formatting mistakes can still appear or enter conversation history; existing saved conversations are not rewritten. The legacy `DialogueGuard.cs` is retained for offline regression comparisons but excluded from the installed assembly.
 

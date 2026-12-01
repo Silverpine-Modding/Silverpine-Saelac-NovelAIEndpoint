@@ -8,6 +8,35 @@ namespace NovelAIEndpoint;
 // after promotion into production.
 internal static class BaselineTurnPolicyV1213
 {
+    internal const string CompatibilityInstructions =
+        "Every named character is a separate person. Never transfer " +
+        "appearance, species, anatomy, possessions, memories, " +
+        "relationships, or personality traits between characters. " +
+        "Attribute a detail only to the character explicitly named with " +
+        "that detail. When uncertain, omit only that detail instead of " +
+        "guessing, but always provide the requested answer.\n" +
+        "A dialogue request is one turn centered on the active NPC. " +
+        "Only the active NPC may speak. Other NPCs on the current conversation " +
+        "roster may only make brief, nonverbal action-based reactions enclosed " +
+        "in paired single asterisks. Do not write, quote, or paraphrase their " +
+        "speech, even inside narration. Do not invent absent participants or write another " +
+        "NPC's full independent turn. Leave the player's actions and decisions " +
+        "to the player. Stop when the active NPC's turn is complete. Do not begin with " +
+        "any character name or role label.\n" +
+        "Never use underscores for emphasis or formatting. Use single " +
+        "asterisks to separate narration from spoken dialogue, not to mark " +
+        "individual sentences or emphasize words. Consecutive actions, body " +
+        "language, and scene descriptions can share one continuous *...* " +
+        "span, including permitted nonverbal reactions by another participant. " +
+        "Do not close and reopen a span merely because the sentence or " +
+        "described actor changes. Open the span before narration starts, " +
+        "close it before spoken dialogue, and open a new span when narration " +
+        "resumes. If the response ends in narration, close that span before " +
+        "ending. Spoken words must remain plain text outside asterisks. " +
+        "If a reply begins with an action, its first non-whitespace character " +
+        "must be an asterisk. Example: *She looks up. Her ears twitch.* " +
+        "Hello there. *She waits for your answer.*";
+
     internal static string Build(string activeSpeaker, IEnumerable<string> conversationNpcs)
     {
         string active = string.IsNullOrWhiteSpace(activeSpeaker) ? "the active NPC" : activeSpeaker.Trim();

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using NovelAIEndpoint;
 
 internal static class Program
@@ -176,7 +177,6 @@ internal static class Program
         Check(groupPolicy.Contains("unlisted character react"));
         Check(DialogueTurnPolicy.Build("Kay", null).Contains("Other conversation participants: none established."));
         Check(DialogueTurnPolicy.Build("Kay", null).Contains("Only Kay may speak in this response."));
-        Check(DialogueTurnPolicy.EmptyRetryCue(groupPolicy).Contains(groupPolicy));
         Check(groupPolicy.Contains("Every spoken sentence belongs to Kay, regardless of which character was most recently mentioned in narration."));
         Check(groupPolicy.Contains("brief, optional nonverbal reactions"));
         Check(groupPolicy.Contains("Do not generate their replies, including quotations inside asterisks."));
@@ -192,7 +192,69 @@ internal static class Program
         Check(multiPolicy.Contains("Other conversation participants: Mira, Gareth (not speakers for this generated turn)."));
         Check(!multiPolicy.Contains("Other conversation participants: Kay"));
         Check(DialogueTurnPolicy.Build("", null).Contains("Generate only the active NPC's contribution to this turn."));
-        Console.WriteLine($"Passed {Passed} dialogue/metadata/policy regression checks.");
+        string close = DialogueTurnPolicy.ClosingCue("Kay");
+        Check(close == "Write only Kay's immediate reaction. For a simple exchange, a few sentences are enough. " +
+            "Respect the scene's word limit. React to what the player just did. " +
+            "If your last warning or question still stands, give the player a chance to answer.");
+        const string instruction = "Summarize this conversation between Kay and Mira in one sentence.";
+        const string prefill = "Sure. Kay and Mira had a conversation about";
+        Check(NovelAIRequestPolicy.IsBroadcast(instruction, prefill));
+        Check(NovelAIRequestPolicy.IsBroadcast(instruction, prefill + " "));
+        Check(!NovelAIRequestPolicy.IsBroadcast("Write a letter", prefill));
+        Check(!NovelAIRequestPolicy.IsBroadcast(instruction, prefill + " supper. What happened next?"));
+        Check(!NovelAIRequestPolicy.IsBroadcast(instruction, ""));
+        foreach (long status in new long[] {400, 401, 403, 404, 422, 429, 502})
+            Check(!NovelAIRequestPolicy.CacheChatFailure(status));
+        Check(NovelAIRequestPolicy.CacheChatFailure(405));
+        var receiptTime = DateTimeOffset.FromUnixTimeSeconds(1700000000);
+        Check(NovelAIRequestPolicy.BackoffSeconds("12", receiptTime, 1) == 12);
+        Check(NovelAIRequestPolicy.BackoffSeconds(receiptTime.AddSeconds(20).ToString("r"), receiptTime, 1) == 20);
+        Check(NovelAIRequestPolicy.BackoffSeconds(null, receiptTime, 1) == 2);
+        Check(NovelAIRequestPolicy.BackoffSeconds("bad", receiptTime, 2) == 4);
+        Check(NovelAIRequestPolicy.BackoffSeconds(null, receiptTime, 12) == 60);
+        const string chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n";
+        const string finish = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        Check(NovelAIChatStream.Read(chunk + finish).Text == "hello");
+        Check(NovelAIChatStream.Read(chunk + "data: [DONE]\n").Text == "hello");
+        Check(NovelAIChatStream.Read(chunk + finish + "data: {\"choices\":[]}\n\ndata: [DONE]").FinishReason == "stop");
+        Check(NovelAIChatStream.Read(": keep-alive\r\n\r\ndata: {\"choices\":\r\ndata: [{\"text\":\"OK\",\"finish_reason\":\"length\"}]}\r\n").Text == "OK");
+        Check(NovelAIChatStream.Read(finish).Text == "");
+        InvalidStream(chunk);
+        InvalidStream(chunk + "data: {\"error\":{\"message\":\"interrupted\"}}\n\ndata: [DONE]");
+        InvalidStream(chunk + "data: {broken}\n\ndata: [DONE]");
+        InvalidStream(chunk + "event: error\n\ndata: [DONE]");
+        InvalidStream(chunk + "data: {\"choices\":[{\"finish_reason\":\"error\"}]}\n\n");
+        InvalidStream("data: [DONE]");
+        // The inputs mirror the game's order. Help belongs in its existing
+        // instruction slots, including when the last assistant text is a prefill.
+        var history = new List<NovelAIPrompt.Message> {
+            new() {role="system", content="Write dialogue for Kay. Lore.\n\nBegin dialog."},
+            new() {role="user", content="Location: town. Player: Hello."},
+            new() {role="assistant", content="Kay: Hello there."},
+            new() {role="user", content="Player: And now? (Kay's turn.) (No more than 100 words.)"}
+        };
+        NovelAIPrompt.ApplyInstructions(history, true, "", groupPolicy, close);
+        Check(history.Count == 4 && history[0].role == "system" && history[0].content.StartsWith("Write dialogue for Kay. Lore."));
+        Check(history[0].content.Contains(groupPolicy) && history[0].content.EndsWith("Begin dialog."));
+        Check(history[1].content == "Location: town. Player: Hello." && history[2].content == "Kay: Hello there.");
+        Check(history[3].content == "Player: And now? (Kay's turn.) (No more than 100 words.)\n\n(" + close + ")");
+        string flattened = NovelAIPrompt.BuildCompletionPrompt(history);
+        Check(flattened.EndsWith("ASSISTANT:\n") && flattened.IndexOf(groupPolicy) == flattened.LastIndexOf(groupPolicy));
+        var summary = new List<NovelAIPrompt.Message> {
+            new() {role="user", content=instruction}, new() {role="assistant", content=prefill}
+        };
+        NovelAIPrompt.ApplyInstructions(summary, false, "root ::= [a-z]+", "", "");
+        Check(summary.Count == 2 && summary[0].content.Contains("root ::=") && summary[0].content.EndsWith(instruction));
+        Check(summary[1].content == prefill && NovelAIPrompt.BuildCompletionPrompt(summary).EndsWith(prefill));
+        Check(!summary[0].content.Contains(close));
+        Console.WriteLine($"Passed {Passed} dialogue, metadata and API regression checks.");
+    }
+
+    private static void InvalidStream(string data)
+    {
+        try { NovelAIChatStream.Read(data); }
+        catch (System.IO.InvalidDataException) { Passed++; return; }
+        throw new Exception("Accepted a damaged chat stream.");
     }
 
     private static void Accept(string input, string expected, bool prefill = false)

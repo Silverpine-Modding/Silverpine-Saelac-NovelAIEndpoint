@@ -52,6 +52,12 @@ internal static class DialogueTurnPolicy
             "Respond naturally to the actual current request.";
     }
 
-    internal static string EmptyRetryCue(string turnCue) =>
-        "The previous response contained no usable text. Provide a nonempty reply now. " + turnCue;
+    internal static string ClosingCue(string activeSpeaker)
+    {
+        string speaker = string.IsNullOrWhiteSpace(activeSpeaker) ? "the active NPC" : activeSpeaker.Trim();
+        return "Write only " + speaker + "'s immediate reaction. For a simple exchange, a few sentences " +
+            "are enough. Respect the scene's word limit. React to what the player just did. " +
+            "If your last warning or question still stands, give the player a chance to answer.";
+    }
+
 }

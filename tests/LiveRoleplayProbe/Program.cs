@@ -90,9 +90,7 @@ internal static class Program
         string sourcePath = Path.Combine(workspace, "Plugin Development", "NovelAIEndpoint", "Plugin.cs");
         string source = File.ReadAllText(sourcePath);
         string version = Regex.Match(source, "PluginVersion = \"([^\"]+)\"").Groups[1].Value;
-        string compatibility = Expand(Between(source, "private const string CompatibilityInstructions =", "private const string UtilityInstructions ="));
-        if (!compatibility.StartsWith("Every named character") || string.IsNullOrEmpty(version))
-            throw new InvalidOperationException("Prompt-source extraction check failed.");
+        if (string.IsNullOrEmpty(version)) throw new InvalidOperationException("Missing plugin version.");
 
         Scenario[] scenarios = reinforced ? Scenarios().Where(s => s.Id != "08_emotion_memory").ToArray() : Scenarios();
         var trials = new List<Trial>();
@@ -115,7 +113,7 @@ internal static class Program
         }
         else
             trials.AddRange(scenarios.Select(s => new Trial(s, mode, 1)));
-        int maximumCalls = trials.Count * 2;
+        int maximumCalls = trials.Count;
         string outputDirectory = Path.Combine(workspace, "artifacts", "NovelAI-Roleplay-Probe-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + (mode == "current" ? "" : "-" + mode));
         Directory.CreateDirectory(outputDirectory);
         var results = new List<CaseResult>();
@@ -149,60 +147,54 @@ internal static class Program
                 if (reinforced) turnCue += "\n\n" + Reinforcement;
                 if (trial.Variant == "speaker-anchor") turnCue = BuildSpeakerAnchorCue(turnCue);
                 if (trial.Variant == "generation-boundary") turnCue = BuildGenerationBoundaryCue(turnCue);
-                string retryCue = DialogueTurnPolicy.EmptyRetryCue(turnCue);
-                var messages = new List<Dictionary<string, string>>
+                string closingCue = comparisonRun ? turnCue : DialogueTurnPolicy.ClosingCue(Active);
+                var sourceMessages = new List<NovelAIPrompt.Message>
                 {
-                    Message("system", compatibility + "\n\n" + turnCue),
-                    Message("system", EmotionMetadata.Strip(Knowledge)),
-                    Message("user", EmotionMetadata.Strip(BuildContext(scenario)) + "\n\n" + turnCue)
+                    new() { role = "system", content = EmotionMetadata.Strip(Knowledge) },
+                    new() { role = "user", content = EmotionMetadata.Strip(BuildContext(scenario)) }
                 };
+                if (comparisonRun)
+                {
+                    sourceMessages.Insert(0, new() { role = "system", content = BaselineTurnPolicyV1213.CompatibilityInstructions + "\n\n" + turnCue });
+                    sourceMessages[^1].content += "\n\n" + turnCue;
+                }
+                else NovelAIPrompt.ApplyInstructions(sourceMessages, true, "", turnCue, closingCue);
+                var messages = sourceMessages.Select(m => Message(m.role, m.content)).ToList();
                 var attempts = new List<Attempt>();
                 results.Add(new CaseResult(scenario.Id, scenario.Purpose, trial.Variant, trial.Repetition, attempts));
-                for (int attempt = 0; attempt < 2; attempt++)
+                if (networkCalls >= maximumCalls) throw new InvalidOperationException("Request bound reached.");
+                var payload = new
                 {
-                    if (networkCalls >= maximumCalls) throw new InvalidOperationException("Request bound reached.");
-                    var payload = new
-                    {
-                        model = "xialong-v1", messages, max_tokens = 512,
-                        temperature = 0.7f, top_k = 64, top_p = 0.95f,
-                        n = 1, echo = false, enable_thinking = false, stream = true
-                    };
-                    using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint);
-                    request.Headers.Add("x-correlation-id", Guid.NewGuid().ToString("N")[..6]);
-                    request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-                    Console.WriteLine($"Sending {trialId}, attempt {attempt + 1} (request {networkCalls + 1}/{maximumCalls} maximum).");
-                    var timer = Stopwatch.StartNew();
-                    networkCalls++;
-                    using var response = await client.SendAsync(request);
-                    if (!response.IsSuccessStatusCode)
-                    {
-                        error = "HTTP " + (int)response.StatusCode + "; stopped without automatic network retries.";
-                        throw new HttpRequestException();
-                    }
-                    string stream = await response.Content.ReadAsStringAsync();
-                    (string raw, string finish) = ReadStream(stream);
-                    timer.Stop();
-                    string emotionHint = EmotionMetadata.ExtractHint(raw, Stops());
-                    string stopped = ApplyLocalStops(EmotionMetadata.Strip(raw));
-                    string returned = DialogueTextCleanup.Clean(stopped, Active);
-                    string failure = string.IsNullOrWhiteSpace(returned) ? "empty response" : "";
-                    attempts.Add(new Attempt(attempt + 1, finish, Math.Round(timer.Elapsed.TotalSeconds, 3),
-                        raw, stopped, failure, returned, emotionHint,
-                        messages.Select(message => new Dictionary<string, string>(message)).ToList()));
-                    Console.WriteLine($"Completed {trialId}: finish={finish}, result={(failure.Length == 0 ? "nonempty" : failure)}. No actor/formatting validation.");
-                    WriteResults();
-                    // Serial calls and a full second after completion. No game configuration is changed.
-                    await Task.Delay(1000);
-                    if (failure.Length == 0) break;
-                    if (attempt == 1)
-                    {
-                        error = "No usable text after one empty-response retry.";
-                        throw new InvalidOperationException();
-                    }
-                    // Same retry placement as the plugin: append to the last user message.
-                    // The rejected assistant response is not inserted into history.
-                    messages[^1]["content"] += "\n\n" + retryCue;
+                    model = "xialong-v1", messages, max_tokens = 512,
+                    temperature = 0.7f, top_k = 64, top_p = 0.95f,
+                    n = 1, echo = false, enable_thinking = false, stream = true
+                };
+                using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint);
+                request.Headers.Add("x-correlation-id", Guid.NewGuid().ToString("N")[..6]);
+                request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                Console.WriteLine($"Sending {trialId}, attempt 1 (request {networkCalls + 1}/{maximumCalls} maximum).");
+                var timer = Stopwatch.StartNew();
+                networkCalls++;
+                using var response = await client.SendAsync(request);
+                if (!response.IsSuccessStatusCode)
+                {
+                    error = "HTTP " + (int)response.StatusCode + "; stopped without automatic network retries.";
+                    throw new HttpRequestException();
                 }
+                string stream = await response.Content.ReadAsStringAsync();
+                (string raw, string finish) = ReadStream(stream);
+                timer.Stop();
+                string emotionHint = EmotionMetadata.ExtractHint(raw, Stops());
+                string stopped = ApplyLocalStops(EmotionMetadata.Strip(raw));
+                string returned = DialogueTextCleanup.Clean(stopped, Active);
+                string failure = string.IsNullOrWhiteSpace(returned) ? "empty response" : "";
+                attempts.Add(new Attempt(1, finish, Math.Round(timer.Elapsed.TotalSeconds, 3),
+                    raw, stopped, failure, returned, emotionHint,
+                    messages.Select(message => new Dictionary<string, string>(message)).ToList()));
+                Console.WriteLine($"Completed {trialId}: finish={finish}, result={(failure.Length == 0 ? "nonempty" : failure)}. No actor/formatting validation.");
+                WriteResults();
+                // Serial calls and a full second after completion. No game configuration is changed.
+                await Task.Delay(1000);
             }
         }
         catch (Exception ex)
@@ -224,7 +216,7 @@ internal static class Program
             {
                 startedUtc, capturedUtc = DateTime.UtcNow, endpoint = Endpoint, model = "xialong-v1",
                 pluginVersion = version, pluginSourceSha256 = sourceHash,
-                setup = "Standalone simulation of Silverpine-style chat prompts, not Unity/game execution. All scenario content is synthetic. Compatibility text extracted from current Plugin.cs; compiled current DialogueTurnPolicy.cs, DialogueTextCleanup.cs and EmotionMetadata.cs. Scenario-specific conversation rosters. Independent scenarios; no game-save data used.",
+                setup = "Standalone simulation of Silverpine-style chat prompts, not Unity/game execution. All scenario content is synthetic. Current mode shares the production prompt builder; comparison modes use the frozen historical layout. Scenario-specific conversation rosters. Independent scenarios; no game-save data used.",
                 parameters = new { max_tokens = 512, temperature = 0.7, top_k = 64, top_p = 0.95, stream = true, enable_thinking = false },
                 mode,
                 baselineTurnPolicyVersion = comparisonRun ? "1.2.13" : "",
@@ -238,10 +230,10 @@ internal static class Program
             report.AppendLine($"Model: `xialong-v1`; plugin instructions: {version}; live API calls: {networkCalls}.");
             report.AppendLine("\nPrompt mode: " + mode + ". All experimental changes are test-only, not installed. Emotion metadata is separated before local stops using current EmotionMetadata.cs.");
             if (comparisonRun)
-                report.AppendLine("\nComparison: three group scenarios, three independent repetitions per arm (nine frozen baseline, nine historical candidate). Arms alternate/interleave. " + comparisonDescription + " Shared compatibility instructions are read from the current Plugin.cs. No controlled seed; this is a small exploratory comparison, not a statistical reliability estimate.");
+                report.AppendLine("\nComparison: three group scenarios, three independent repetitions per arm (nine frozen baseline, nine historical candidate). Arms alternate/interleave. " + comparisonDescription + " Historical compatibility instructions are frozen. No controlled seed; this is a small exploratory comparison, not a statistical reliability estimate.");
             report.AppendLine("\nAll character profiles, knowledge, memories and conversations are fictional test fixtures. This is not an in-game integration test. Sampling: temperature 0.7, top-k 64, top-p 0.95, 512-token output ceiling; serial calls with a one-second cooldown.");
-            report.AppendLine("\nEach prompt uses the plugin's current system instructions, a Silverpine-style knowledge/character system message, and a user message containing memories, location, surroundings, player/active-NPC profiles, recent dialogue and the current-turn cue. Exact sent messages are in results.json (no authentication headers).");
-            report.AppendLine("\nOnly empty responses are retried. There are no actor/formatting checks or quality scores. Review absent-participant inventions and any other NPC's speech manually; listed conversation NPCs may only make brief nonverbal reactions inside paired single asterisks. Only the active NPC may speak. Raw output and the post-stop text are recorded separately.");
+            report.AppendLine("\nCurrent-mode prompts embed policy in the Silverpine-style system message and put a short cue on its last user turn. Historical comparisons use the historical message layout. Exact sent messages are in results.json (no authentication headers).");
+            report.AppendLine("\nEach sample is generated once. There are no actor/formatting checks or quality scores. Review absent-participant inventions and any other NPC's speech manually; listed conversation NPCs may only make brief nonverbal reactions inside paired single asterisks. Only the active NPC may speak. Raw output and the post-stop text are recorded separately.");
             if (error != null) report.AppendLine("\nRun stopped: " + error);
             foreach (CaseResult result in results)
             {
@@ -301,21 +293,6 @@ internal static class Program
             "Respond naturally to the actual current request.";
     }
 
-    private static string Between(string source, string start, string end)
-    {
-        int first = source.IndexOf(start, StringComparison.Ordinal);
-        int last = source.IndexOf(end, first + start.Length, StringComparison.Ordinal);
-        if (first < 0 || last < 0) throw new InvalidOperationException("Source boundary not found.");
-        return source[first..last];
-    }
-
-    private static string Expand(string expression)
-    {
-        var output = new StringBuilder();
-        foreach (Match match in Regex.Matches(expression, "\"(?:\\\\.|[^\"\\\\])*\""))
-            output.Append(JsonSerializer.Deserialize<string>(match.Value));
-        return output.ToString();
-    }
 
     private static string[] Stops() => ["\n", "<api_user>", "<api_assistant>", "USER:", "ASSISTANT:", "SYSTEM:", .. Others.Select(name => name + ":")];
 

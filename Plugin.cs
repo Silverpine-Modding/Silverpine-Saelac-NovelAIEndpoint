@@ -13,6 +13,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using TMPro;
+using static NovelAIEndpoint.NovelAIPrompt;
 using UnityEngine;
 using UnityEngine.Networking;
 
@@ -23,12 +24,13 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string PluginGuid = "com.silverpine.novelai-endpoint";
     public const string PluginName = "NovelAI Endpoint";
-    public const string PluginVersion = "1.2.14";
+    public const string PluginVersion = "1.2.16";
 
     internal static ManualLogSource Log = null!;
     internal static ConfigEntry<bool> UseNovelAI = null!;
     internal static ConfigEntry<string> Model = null!;
     internal static ConfigEntry<float> RequestDelaySeconds = null!;
+    internal static ConfigEntry<float> DialogueFrequencyPenalty = null!;
     internal static ConfigEntry<bool> SendStopSequences = null!;
     internal static ConfigEntry<string> EncryptedApiKey = null!;
     internal static ConfigEntry<bool> SeparateKeyMigrationComplete = null!;
@@ -68,6 +70,10 @@ public sealed class Plugin : BaseUnityPlugin
             "Sends a bounded set of Silverpine stop sequences to NovelAI " +
             "text-completion requests. Streaming chat requests enforce " +
             "their stops locally.");
+        DialogueFrequencyPenalty = Config.Bind("Endpoint", "Dialogue Frequency Penalty", 0f,
+            new ConfigDescription("Optional penalty for repeated tokens in NPC dialogue. " +
+                "Zero uses NovelAI's default. This does not set a reply length.",
+                new AcceptableValueRange<float>(0f, 1f)));
         EncryptedApiKey = Config.Bind(
             "Authentication",
             "Encrypted API Key",
@@ -123,37 +129,23 @@ public sealed class Plugin : BaseUnityPlugin
 internal static class ProviderApiKeyManager
 {
     private static TMP_InputField ApiKeyInputField = null!;
-    private static string OpenRouterApiKey = "";
+    private static TMP_InputField.OnChangeEvent SilverpineKeyChanged = null!;
+    private static TMP_InputField.OnChangeEvent NovelAIKeyChanged = null!;
 
     internal static void Attach(SettingsUI settings)
     {
         ApiKeyInputField = Traverse.Create(settings)
             .Field("apiKeyInputField")
             .GetValue<TMP_InputField>();
-        ApiKeyInputField.onValueChanged.AddListener(value =>
-        {
-            if (!Plugin.UseNovelAI.Value)
-            {
-                // Silverpine's listener runs first and has already updated its
-                // own plaintext-in-memory OpenRouter value.
-                OpenRouterApiKey = settings.apiKey ?? "";
-                return;
-            }
-
-            Plugin.SaveNovelAIApiKey(value);
-
-            // Silverpine's original listener temporarily copied the visible
-            // field into apiKey and saved it. Restore the OpenRouter value and
-            // immediately rewrite settings.json so the providers stay separate.
-            settings.apiKey = OpenRouterApiKey;
-            SaveSilverpineConfig(settings);
-        });
+        SilverpineKeyChanged = ApiKeyInputField.onValueChanged;
+        NovelAIKeyChanged = new TMP_InputField.OnChangeEvent();
+        NovelAIKeyChanged.AddListener(Plugin.SaveNovelAIApiKey);
+        if (Plugin.UseNovelAI.Value)
+            ApiKeyInputField.onValueChanged = NovelAIKeyChanged;
     }
 
     internal static void AfterSettingsLoaded(SettingsUI settings)
     {
-        OpenRouterApiKey = settings.apiKey ?? "";
-
         if (!Plugin.SeparateKeyMigrationComplete.Value)
         {
             // Versions through 1.2.5 reused Silverpine's OpenRouter field. If
@@ -165,7 +157,6 @@ internal static class ProviderApiKeyManager
             {
                 Plugin.SaveNovelAIApiKey(settings.apiKey);
                 settings.apiKey = "";
-                OpenRouterApiKey = "";
                 SaveSilverpineConfig(settings);
                 Plugin.Log.LogInfo(
                     "Migrated the existing NovelAI token into the plugin's " +
@@ -175,41 +166,22 @@ internal static class ProviderApiKeyManager
             Plugin.SeparateKeyMigrationComplete.Value = true;
         }
 
-        ShowSelectedProviderKey(Plugin.UseNovelAI.Value);
+        OnProviderChanged(settings, Plugin.UseNovelAI.Value);
     }
 
     internal static void OnProviderChanged(
         SettingsUI settings,
         bool novelAISelected)
     {
-        if (novelAISelected)
-        {
-            OpenRouterApiKey = settings.apiKey ?? "";
-        }
-        else
-        {
-            settings.apiKey = OpenRouterApiKey;
-        }
-
-        ShowSelectedProviderKey(novelAISelected);
-    }
-
-    internal static void PrepareNovelAI(SettingsUI settings, string token)
-    {
-        OpenRouterApiKey = settings.apiKey ?? "";
-        Plugin.SaveNovelAIApiKey(token);
-        ShowSelectedProviderKey(novelAISelected: true);
-    }
-
-    private static void ShowSelectedProviderKey(bool novelAISelected)
-    {
         if (ApiKeyInputField == null)
             return;
-
+        // Only one provider owns edits. Keep the original event (and its
+        // listeners) intact for switching back to Silverpine's API field.
+        ApiKeyInputField.onValueChanged = novelAISelected ? NovelAIKeyChanged : SilverpineKeyChanged;
         ApiKeyInputField.SetTextWithoutNotify(
             novelAISelected
                 ? Plugin.GetNovelAIApiKey()
-                : OpenRouterApiKey);
+                : settings.apiKey ?? "");
     }
 
     private static void SaveSilverpineConfig(SettingsUI settings)
@@ -454,7 +426,8 @@ internal static class EndpointChoiceDialogPatch
         void Start(string token)
         {
             SettingsUI settings = SettingsUI.Instance;
-            ProviderApiKeyManager.PrepareNovelAI(settings, token);
+            Plugin.SaveNovelAIApiKey(token);
+            ProviderApiKeyManager.OnProviderChanged(settings, true);
             settings.apiUrl = NovelAIClient.BaseUrl;
             settings.useAIServer = false;
             settings.useAPIModel = true;
@@ -495,39 +468,10 @@ internal static class NovelAIClient
         new(StringComparer.Ordinal);
     private static string LastValidationFailureModel = "";
     private static DateTime LastValidationFailureUtc = DateTime.MinValue;
-    private static DateTime LastRequestCompletedUtc = DateTime.MinValue;
-    private const string CompatibilityInstructions =
-        "Every named character is a separate person. Never transfer " +
-        "appearance, species, anatomy, possessions, memories, " +
-        "relationships, or personality traits between characters. " +
-        "Attribute a detail only to the character explicitly named with " +
-        "that detail. When uncertain, omit only that detail instead of " +
-        "guessing, but always provide the requested answer.\n" +
-        "A dialogue request is one turn centered on the active NPC. " +
-        "Only the active NPC may speak. Other NPCs on the current conversation " +
-        "roster may only make brief, nonverbal action-based reactions enclosed " +
-        "in paired single asterisks. Do not write, quote, or paraphrase their " +
-        "speech, even inside narration. Do not invent absent participants or write another " +
-        "NPC's full independent turn. Leave the player's actions and decisions " +
-        "to the player. Stop when the active NPC's turn is complete. Do not begin with " +
-        "any character name or role label.\n" +
-        "Never use underscores for emphasis or formatting. Use single " +
-        "asterisks to separate narration from spoken dialogue, not to mark " +
-        "individual sentences or emphasize words. Consecutive actions, body " +
-        "language, and scene descriptions can share one continuous *...* " +
-        "span, including permitted nonverbal reactions by another participant. " +
-        "Do not close and reopen a span merely because the sentence or " +
-        "described actor changes. Open the span before narration starts, " +
-        "close it before spoken dialogue, and open a new span when narration " +
-        "resumes. If the response ends in narration, close that span before " +
-        "ending. Spoken words must remain plain text outside asterisks. " +
-        "If a reply begins with an action, its first non-whitespace character " +
-        "must be an asterisk. Example: *She looks up. Her ears twitch.* " +
-        "Hello there. *She waits for your answer.*";
-    private const string UtilityInstructions =
-        "Follow the user's requested output format exactly. Return only the " +
-        "requested answer, with no role label, explanation, commentary, or " +
-        "Markdown code fence.";
+    private static readonly System.Diagnostics.Stopwatch RequestClock = System.Diagnostics.Stopwatch.StartNew();
+    private static double LastRequestEnd = double.NegativeInfinity;
+    private static double RateLimitedUntil;
+    private static int ConsecutiveRateLimits;
 
     [Serializable]
     private sealed class CompletionRequest
@@ -568,12 +512,6 @@ internal static class NovelAIClient
         public string id = "";
     }
 
-    [Serializable]
-    private sealed class Message
-    {
-        public string role = "";
-        public string content = "";
-    }
 
     [Serializable]
     private sealed class Response
@@ -624,21 +562,10 @@ internal static class NovelAIClient
         await RequestGate.WaitAsync();
         try
         {
-            double cooldown = Math.Max(
-                0.0,
-                Plugin.RequestDelaySeconds.Value);
-            double elapsed = (
-                DateTime.UtcNow - LastRequestCompletedUtc).TotalSeconds;
-            double remaining = cooldown - elapsed;
-            if (remaining > 0.0)
-            {
-                await Task.Delay(TimeSpan.FromSeconds(remaining));
-            }
             return await GenerateCore(genParams, activeSpeaker, activeNpc, turnCue);
         }
         finally
         {
-            LastRequestCompletedUtc = DateTime.UtcNow;
             RequestGate.Release();
         }
     }
@@ -662,17 +589,11 @@ internal static class NovelAIClient
             ? messages[messages.Count - 1].content
             : "";
         string model = Plugin.Model.Value.Trim();
-        string completionPrompt = BuildCompletionPrompt(
-            messages,
-            genParams.isDialog,
-            genParams.grammar,
-            turnCue);
-        List<Message> chatMessages = BuildChatMessages(
-            messages,
-            genParams.isDialog,
-            genParams.grammar,
-            turnCue);
-        bool isConversationBroadcast = IsConversationBroadcast(genParams);
+        string closingCue = genParams.isDialog ? DialogueTurnPolicy.ClosingCue(activeSpeaker) : "";
+        bool isConversationBroadcast = !genParams.isDialog && hasAssistantPrefill &&
+            messages.Count >= 2 && messages[messages.Count - 2].role == "user" &&
+            NovelAIRequestPolicy.IsBroadcast(messages[messages.Count - 2].content, assistantPrefill);
+        ApplyInstructions(messages, genParams.isDialog, genParams.grammar, turnCue, closingCue);
 
         string[] silverpineStopSequences = (genParams.stop_sequence ??
                 Array.Empty<string>())
@@ -695,11 +616,13 @@ internal static class NovelAIClient
         float temperature = Mathf.Max(0.1f, genParams.temperature);
         int topK = genParams.top_k == 0 ? 64 : genParams.top_k;
         float topP = genParams.top_p <= 0f ? 1f : genParams.top_p;
+        float frequencyPenalty = genParams.isDialog ? Plugin.DialogueFrequencyPenalty.Value : 0f;
 
         var completionPayload = new CompletionRequest
         {
             model = model,
-            prompt = completionPrompt,
+            prompt = hasAssistantPrefill || ChatUnsupportedModels.Contains(model)
+                ? BuildCompletionPrompt(messages) : "",
             max_tokens = maxTokens,
             temperature = temperature,
             top_k = topK,
@@ -709,7 +632,7 @@ internal static class NovelAIClient
         var chatPayload = new ChatRequest
         {
             model = model,
-            messages = chatMessages,
+            messages = messages,
             max_tokens = maxTokens,
             temperature = temperature,
             top_k = topK,
@@ -724,69 +647,19 @@ internal static class NovelAIClient
             !ChatUnsupportedModels.Contains(model);
         LogRouteOnce(model, useChatEndpoint);
 
-        async Task<(Choice choice, string rawResponse)> SendSelected()
-        {
-            if (!useChatEndpoint)
-                return await SendWithStopFallback(completionPayload);
-
-            try
-            {
-                return await SendChat(chatPayload);
-            }
-            catch (NovelAIRequestException exception)
-                when (IsChatCompatibilityFailure(exception.ResponseCode))
-            {
-                ChatUnsupportedModels.Add(model);
-                useChatEndpoint = false;
-                Plugin.Log.LogWarning(
-                    $"NovelAI's chat endpoint rejected model '{model}' " +
-                    $"(HTTP {exception.ResponseCode}; " +
-                    $"{GetSafeErrorDetail(exception)}). " +
-                    $"Message layout: {DescribeMessageLayout(chatMessages)}. " +
-                    "Falling back to text completions for this model for " +
-                    "the rest of this game session.");
-                LogRouteOnce(model, false);
-                return await SendWithStopFallback(completionPayload);
-            }
-        }
-
-        void AddRetryCue(string cue)
-        {
-            completionPayload.prompt +=
-                "\n\nUSER:\n" + cue + "\n\nASSISTANT:\n" + assistantPrefill;
-
-            if (chatPayload.messages.Count > 0 &&
-                chatPayload.messages[chatPayload.messages.Count - 1].role ==
-                    "user")
-            {
-                chatPayload.messages[chatPayload.messages.Count - 1].content +=
-                    "\n\n" + cue;
-            }
-            else
-            {
-                chatPayload.messages.Add(new Message
-                {
-                    role = "user",
-                    content = cue
-                });
-            }
-        }
-
         Choice choice;
-        string rawResponse;
         try
         {
-            (choice, rawResponse) = await SendSelected();
+            choice = useChatEndpoint ? await SendChat(chatPayload, frequencyPenalty)
+                                     : await SendCompletion(completionPayload, frequencyPenalty);
         }
-        catch
+        catch (NovelAIRequestException exception)
         {
-            Plugin.Log.LogError(
-                "NovelAI rejected a request with " +
-                $"the {(useChatEndpoint ? "chat" : "completion")} endpoint, " +
-                $"{messages.Count} converted messages, " +
-                $"{stopSequences.Length} local stop sequences, " +
-                $"prefill length {GetPrefillLength(messages)}, " +
-                $"and prompt length {genParams.prompt?.Length ?? 0}.");
+            if (useChatEndpoint && NovelAIRequestPolicy.CacheChatFailure(exception.ResponseCode))
+            {
+                ChatUnsupportedModels.Add(model);
+                Plugin.Log.LogWarning($"NovelAI chat does not allow POST for '{model}'. Future requests will use text completions.");
+            }
             throw;
         }
 
@@ -794,41 +667,15 @@ internal static class NovelAIClient
             .Concat(new[] { "USER:", "ASSISTANT:", "SYSTEM:" })
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
-        string output = "";
-        string emotionHint = "";
         bool isExpressionRequest = !genParams.isDialog && (genParams.prompt ?? "").IndexOf(
             "Which one of these expressions would ", StringComparison.OrdinalIgnoreCase) >= 0;
-        for (int attempt = 0; attempt < 2; attempt++)
-        {
-            string rawText = GetChoiceText(choice);
-            string withoutEmotion = EmotionMetadata.Strip(rawText);
-            emotionHint = genParams.isDialog ? EmotionMetadata.ExtractHint(rawText, localStopSequences) : "";
-            // Expression classification may itself use an emotion label to
-            // identify the requested option. Other outputs must be clean before
-            // Silverpine can display, summarize or save them.
-            output = ApplyLocalStops(isExpressionRequest ? rawText : withoutEmotion, localStopSequences);
-            if (genParams.isDialog)
-                output = DialogueTextCleanup.Clean(output, activeSpeaker);
-            if (!string.IsNullOrWhiteSpace(output))
-                break;
-
-            // No actor/formatting validation or retries: only recover a truly
-            // empty result after metadata, role-stop and cosmetic cleanup.
-            if (attempt == 1)
-            {
-                Plugin.Log.LogError("NovelAI returned an empty response after one retry.");
-                throw new Exception("NovelAI returned no usable text after one retry.");
-            }
-            Plugin.Log.LogWarning("NovelAI returned no usable text after cleanup" +
-                "; retrying once with an explicit answer/turn cue.");
-            double retryDelay = Math.Max(
-                0.0,
-                Plugin.RequestDelaySeconds.Value);
-            if (retryDelay > 0.0)
-                await Task.Delay(TimeSpan.FromSeconds(retryDelay));
-            AddRetryCue(BuildBoundaryRetryCue(genParams.isDialog, turnCue));
-            (choice, rawResponse) = await SendSelected();
-        }
+        string rawText = GetChoiceText(choice) ?? "";
+        string emotionHint = genParams.isDialog ? EmotionMetadata.ExtractHint(rawText, localStopSequences) : "";
+        string output = ApplyLocalStops(isExpressionRequest ? rawText : EmotionMetadata.Strip(rawText), localStopSequences);
+        if (genParams.isDialog)
+            output = DialogueTextCleanup.Clean(output, activeSpeaker);
+        if (string.IsNullOrWhiteSpace(output))
+            throw new Exception("NovelAI returned no usable text on the first attempt.");
 
         if (genParams.isDialog && activeNpc != null)
             NovelAIExpressionHintPatch.Hints.Set(activeNpc, emotionHint, DateTime.UtcNow);
@@ -865,23 +712,6 @@ internal static class NovelAIClient
             .ToArray();
     }
 
-    private static async Task<(Choice choice, string rawResponse)>
-        SendWithStopFallback(CompletionRequest payload)
-    {
-        try
-        {
-            return await SendCompletion(payload);
-        }
-        catch (NovelAIRequestException exception)
-            when (exception.ResponseCode == 400 && payload.stop.Length > 0)
-        {
-            Plugin.Log.LogWarning(
-                "NovelAI rejected server-side stop sequences; retrying " +
-                "this request once with local stops only.");
-            payload.stop = Array.Empty<string>();
-            return await SendCompletion(payload);
-        }
-    }
 
     private static async Task EnsureConfiguredModelAvailable()
     {
@@ -898,9 +728,7 @@ internal static class NovelAIClient
         request.timeout = 30;
         SetStandardHeaders(request);
 
-        UnityWebRequestAsyncOperation operation = request.SendWebRequest();
-        while (!operation.isDone)
-            await Task.Yield();
+        await SendPaced(request);
 
         if (request.result != UnityWebRequest.Result.Success)
         {
@@ -934,16 +762,16 @@ internal static class NovelAIClient
         LastValidationFailureUtc = DateTime.MinValue;
     }
 
-    private static async Task<(Choice choice, string rawResponse)>
-        SendCompletion(CompletionRequest payload)
+    private static async Task<Choice>
+        SendCompletion(CompletionRequest payload, float frequencyPenalty)
     {
         return await SendGenerationRequest(
             "/completions",
-            JsonUtility.ToJson(payload));
+            AddFrequencyPenalty(JsonUtility.ToJson(payload), frequencyPenalty));
     }
 
-    private static async Task<(Choice choice, string rawResponse)>
-        SendChat(ChatRequest payload)
+    private static async Task<Choice>
+        SendChat(ChatRequest payload, float frequencyPenalty)
     {
         // Use the same serializer Silverpine uses for its native OpenRouter
         // chat requests. Unity's JsonUtility is reliable for the flat text
@@ -952,6 +780,7 @@ internal static class NovelAIClient
         string json = StringSerializationAPI.SerializeCompact(
             typeof(ChatRequest),
             payload);
+        json = AddFrequencyPenalty(json, frequencyPenalty);
         int serializedRoleCount = Regex.Matches(
             json,
             "\\\"role\\\"\\s*:").Count;
@@ -971,18 +800,16 @@ internal static class NovelAIClient
         request.downloadHandler = new DownloadHandlerBuffer();
         SetStandardHeaders(request, "text/event-stream");
 
-        UnityWebRequestAsyncOperation operation = request.SendWebRequest();
-        while (!operation.isDone)
-            await Task.Yield();
+        await SendPaced(request);
 
         if (request.result != UnityWebRequest.Result.Success)
             throw CreateException(request);
 
         string rawResponse = request.downloadHandler.text;
-        return (ParseChatEventStream(rawResponse), rawResponse);
+        return ParseChatEventStream(rawResponse);
     }
 
-    private static async Task<(Choice choice, string rawResponse)>
+    private static async Task<Choice>
         SendGenerationRequest(string path, string json)
     {
         using var request = new UnityWebRequest(
@@ -994,9 +821,7 @@ internal static class NovelAIClient
         request.downloadHandler = new DownloadHandlerBuffer();
         SetStandardHeaders(request);
 
-        UnityWebRequestAsyncOperation operation = request.SendWebRequest();
-        while (!operation.isDone)
-            await Task.Yield();
+        await SendPaced(request);
 
         if (request.result != UnityWebRequest.Result.Success)
             throw CreateException(request);
@@ -1008,13 +833,44 @@ internal static class NovelAIClient
         if (response?.choices == null || response.choices.Count == 0)
             throw new Exception("NovelAI returned no completion choices.");
 
-        return (response.choices[0], rawResponse);
+        return response.choices[0];
     }
 
-    private static bool IsChatCompatibilityFailure(long responseCode)
+    private static string AddFrequencyPenalty(string json, float penalty)
     {
-        return responseCode == 400 || responseCode == 404 ||
-               responseCode == 405 || responseCode == 422;
+        if (!(penalty > 0f)) return json;
+        var body = FullSerializer.fsJsonParser.Parse(json);
+        body.AsDictionary["frequency_penalty"] = new FullSerializer.fsData((double)penalty);
+        return FullSerializer.fsJsonPrinter.CompressedJson(body);
+    }
+
+    // All callers hold RequestGate, including the initial model lookup.
+    private static async Task SendPaced(UnityWebRequest request)
+    {
+        double cooldown = Plugin.RequestDelaySeconds.Value;
+        if (double.IsNaN(cooldown) || double.IsInfinity(cooldown)) cooldown = 1;
+        double earliest = Math.Max(LastRequestEnd + Math.Max(0, cooldown), RateLimitedUntil);
+        double remaining;
+        while ((remaining = earliest - RequestClock.Elapsed.TotalSeconds) > 0)
+            await Task.Delay((int)Math.Ceiling(Math.Min(remaining, 3600) * 1000));
+        try
+        {
+            UnityWebRequestAsyncOperation operation = request.SendWebRequest();
+            while (!operation.isDone) await Task.Yield();
+        }
+        finally
+        {
+            LastRequestEnd = RequestClock.Elapsed.TotalSeconds;
+        }
+        if (request.responseCode == 429)
+        {
+            double seconds = NovelAIRequestPolicy.BackoffSeconds(request.GetResponseHeader("Retry-After"),
+                DateTimeOffset.UtcNow, ++ConsecutiveRateLimits);
+            RateLimitedUntil = LastRequestEnd + seconds;
+            Plugin.Log.LogWarning($"NovelAI rate limit: pausing queued requests for at least {seconds:F1}s.");
+        }
+        else if (request.result == UnityWebRequest.Result.Success)
+            ConsecutiveRateLimits = 0;
     }
 
     private static string GetChoiceText(Choice choice)
@@ -1028,101 +884,10 @@ internal static class NovelAIClient
 
     private static Choice ParseChatEventStream(string rawResponse)
     {
-        var combinedText = new StringBuilder();
-        var combinedChoice = new Choice();
-        int eventCount = 0;
-
-        foreach (string rawLine in Regex.Split(rawResponse ?? "", "\\r?\\n"))
-        {
-            if (!rawLine.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            string data = rawLine.Substring("data:".Length).Trim();
-            if (data.Length == 0 || data == "[DONE]")
-                continue;
-
-            Response response;
-            try
-            {
-                response = (Response)StringSerializationAPI.Deserialize(
-                    typeof(Response),
-                    data);
-            }
-            catch (Exception exception)
-            {
-                Plugin.Log.LogWarning(
-                    "NovelAI returned an unreadable chat stream event of " +
-                    $"length {data.Length}: {exception.Message}");
-                continue;
-            }
-
-            if (response?.choices == null || response.choices.Count == 0)
-                continue;
-
-            eventCount++;
-            Choice chunk = response.choices[0];
-            string chunkText = GetChoiceText(chunk);
-            if (!string.IsNullOrEmpty(chunkText))
-                combinedText.Append(chunkText);
-            if (!string.IsNullOrEmpty(chunk.finish_reason))
-                combinedChoice.finish_reason = chunk.finish_reason;
-            if (!string.IsNullOrEmpty(chunk.matched_stop))
-                combinedChoice.matched_stop = chunk.matched_stop;
-        }
-
-        if (eventCount == 0)
-            throw new Exception(
-                "NovelAI returned no readable chat stream events.");
-
-        string streamedText = combinedText.ToString();
-        string withoutTransportPadding = streamedText.TrimStart('\r', '\n');
-        if (withoutTransportPadding.Length != streamedText.Length)
-        {
-            Plugin.Log.LogDebug(
-                "Removed leading SSE chat line breaks before applying " +
-                "Silverpine's newline stop boundary.");
-        }
-        combinedChoice.text = withoutTransportPadding;
-        Plugin.Log.LogDebug(
-            $"NovelAI chat stream contained {eventCount} events and " +
-            $"{combinedChoice.text.Length} text characters.");
-        return combinedChoice;
+        var stream = NovelAIChatStream.Read(rawResponse);
+        return new Choice { text = stream.Text, finish_reason = stream.FinishReason };
     }
 
-    private static string DescribeMessageLayout(List<Message> messages)
-    {
-        int totalCharacters = messages.Sum(
-            message => message.content?.Length ?? 0);
-        string sequence = string.Join(
-            ">",
-            messages.Take(32).Select(message =>
-                $"{message.role}({message.content?.Length ?? 0})"));
-        if (messages.Count > 32)
-            sequence += $">...(+{messages.Count - 32})";
-        return $"{messages.Count} messages, {totalCharacters} characters " +
-               $"[{sequence}]";
-    }
-
-    private static string GetSafeErrorDetail(
-        NovelAIRequestException exception)
-    {
-        Match match = Regex.Match(
-            exception.Message ?? "",
-            @"""message""\s*:\s*""(?<value>(?:\\.|[^""\\])*)""");
-        if (!match.Success)
-            return "no structured server error message";
-
-        string detail = match.Groups["value"].Value
-            .Replace("\\\"", "\"")
-            .Replace("\\\\", "\\");
-        detail = new string(detail
-            .Where(character => !char.IsControl(character))
-            .Take(400)
-            .ToArray());
-        return detail.Length == 0
-            ? "empty structured server error message"
-            : detail;
-    }
 
     private static void LogRouteOnce(string model, bool useChatEndpoint)
     {
@@ -1205,16 +970,6 @@ internal static class NovelAIClient
         return trimmedStart.Substring(marker.Length).TrimStart();
     }
 
-    private static string BuildBoundaryRetryCue(bool isDialog, string turnCue)
-    {
-        if (isDialog)
-        {
-            return DialogueTurnPolicy.EmptyRetryCue(turnCue);
-        }
-
-        return "Provide only the requested answer now. Do not include a " +
-            "USER, ASSISTANT, or SYSTEM label.";
-    }
 
     private static string[] GetConversationNpcNames(NeuralNPC activeNpc)
     {
@@ -1229,132 +984,7 @@ internal static class NovelAIClient
             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
-    private static bool IsConversationBroadcast(GenParams genParams)
-    {
-        string prompt = genParams.prompt ?? "";
-        return prompt.IndexOf(
-                   "Summarize this conversation between ",
-                   StringComparison.OrdinalIgnoreCase) >= 0 &&
-               prompt.IndexOf(
-                   "had a conversation about ",
-                   StringComparison.OrdinalIgnoreCase) >= 0;
-    }
 
-    private static int GetPrefillLength(List<Message> messages)
-    {
-        if (messages.Count == 0 ||
-            messages[messages.Count - 1].role != "assistant")
-            return 0;
-        return messages[messages.Count - 1].content?.Length ?? 0;
-    }
-
-    private static List<Message> BuildChatMessages(
-        List<Message> messages,
-        bool isDialog,
-        string grammar,
-        string turnCue)
-    {
-        var chatMessages = new List<Message>
-        {
-            new()
-            {
-                role = "system",
-                content = BuildInstructionText(isDialog, grammar, turnCue)
-            }
-        };
-
-        // Copy rather than reuse the converted messages. Empty-response retry
-        // cues may extend the chat request and must not alter the completion
-        // fallback's source data.
-        chatMessages.AddRange(messages.Select(message => new Message
-        {
-            role = message.role,
-            content = message.content
-        }));
-
-        if (isDialog)
-        {
-            // Silverpine embeds its turn cue in a user message, not necessarily
-            // a system message. Put the reminder at the actual generation point.
-            if (chatMessages[chatMessages.Count - 1].role == "user")
-            {
-                chatMessages[chatMessages.Count - 1].content += "\n\n" + turnCue;
-            }
-            else
-                chatMessages.Add(new Message { role = "user", content = turnCue });
-        }
-        return chatMessages;
-    }
-
-    private static string BuildInstructionText(
-        bool isDialog, string grammar, string turnCue)
-    {
-        var instructions = new StringBuilder(
-            isDialog ? CompatibilityInstructions : UtilityInstructions);
-        if (isDialog)
-        {
-            instructions.Append("\n\n");
-            instructions.Append(turnCue);
-        }
-        if (!isDialog && !string.IsNullOrWhiteSpace(grammar))
-        {
-            instructions.Append(
-                "\nThe response must strictly match this GBNF grammar; " +
-                "do not repeat the grammar:\n");
-            instructions.Append(grammar);
-        }
-        return instructions.ToString();
-    }
-
-    private static string BuildCompletionPrompt(
-        List<Message> messages,
-        bool isDialog,
-        string grammar,
-        string turnCue)
-    {
-        var prompt = new StringBuilder();
-        prompt.Append("SYSTEM:\n");
-        prompt.Append(BuildInstructionText(isDialog, grammar, turnCue));
-        prompt.Append("\n\n");
-
-        for (int index = 0; index < messages.Count; index++)
-        {
-            Message message = messages[index];
-            if (isDialog && index == messages.Count - 1 &&
-                message.role == "assistant")
-            {
-                prompt.Append("USER:\n");
-                prompt.Append(turnCue);
-                prompt.Append("\n\n");
-            }
-            prompt.Append(message.role.ToUpperInvariant());
-            prompt.Append(":\n");
-            prompt.Append(message.content);
-
-            // A final assistant message is Silverpine's completion prefill
-            // (for example, an overheard-conversation summary ending in
-            // "had a conversation about "). Do not terminate that unfinished
-            // turn with a blank line or Xialong may stop without answering.
-            bool isFinalAssistantPrefill =
-                index == messages.Count - 1 &&
-                message.role == "assistant";
-            if (!isFinalAssistantPrefill)
-                prompt.Append("\n\n");
-        }
-
-        if (messages.Count == 0 ||
-            messages[messages.Count - 1].role != "assistant")
-        {
-            if (isDialog)
-            {
-                prompt.Append("USER:\n");
-                prompt.Append(turnCue);
-                prompt.Append("\n\n");
-            }
-            prompt.Append("ASSISTANT:\n");
-        }
-        return prompt.ToString();
-    }
 
     private static List<Message> ConvertMessages(string prompt)
     {
@@ -1385,14 +1015,14 @@ internal static class NovelAIClient
             });
         }
 
-        if (!converted.Any(message => message.role == "user"))
+        if (converted.Count > 0 && converted.All(message => message.role == "system"))
+            converted[converted.Count - 1].role = "user"; // Single copy of the actual task.
+        if (converted.Count == 0)
         {
             converted.Add(new Message
             {
                 role = "user",
-                content = string.IsNullOrEmpty(prompt)
-                    ? "Continue."
-                    : SanitizeContent(prompt)
+                content = "Continue."
             });
         }
         return converted;

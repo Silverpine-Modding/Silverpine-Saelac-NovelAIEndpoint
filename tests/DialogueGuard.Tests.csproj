@@ -9,6 +9,13 @@
     <Compile Include="..\EmotionMetadata.cs" Link="EmotionMetadata.cs" />
     <Compile Include="..\DialogueTextCleanup.cs" Link="DialogueTextCleanup.cs" />
     <Compile Include="..\DialogueTurnPolicy.cs" Link="DialogueTurnPolicy.cs" />
+    <Compile Include="..\NovelAIRequestPolicy.cs" Link="NovelAIRequestPolicy.cs" />
+    <Compile Include="..\NovelAIChatStream.cs" Link="NovelAIChatStream.cs" />
+    <Compile Include="..\NovelAIPrompt.cs" Link="NovelAIPrompt.cs" />
+    <Reference Include="Assembly-CSharp">
+      <HintPath>..\..\..\Silverpine_Data\Managed\Assembly-CSharp.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
     <Compile Include="Program.cs" />
   </ItemGroup>
 </Project>

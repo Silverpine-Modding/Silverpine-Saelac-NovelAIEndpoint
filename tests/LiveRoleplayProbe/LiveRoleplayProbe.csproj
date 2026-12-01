@@ -9,6 +9,7 @@
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="BaselineTurnPolicyV1213.cs" />
+    <Compile Include="..\..\NovelAIPrompt.cs" Link="NovelAIPrompt.cs" />
     <Compile Include="..\..\DialogueTextCleanup.cs" Link="DialogueTextCleanup.cs" />
     <Compile Include="..\..\DialogueTurnPolicy.cs" Link="DialogueTurnPolicy.cs" />
     <Compile Include="..\..\EmotionMetadata.cs" Link="EmotionMetadata.cs" />
