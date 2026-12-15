@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using NovelAIEndpoint;
 
 internal static class Program
@@ -113,27 +115,48 @@ internal static class Program
         Metadata("Hello. Emotion: 'worried'", "Hello.", "worried");
         Metadata("Hello. Emotion: **happy**", "Hello.", "happy");
         Metadata("Hello. Emotion: *happy*", "Hello.", "happy");
-        CacheResult(EmotionMetadata.ExtractHint("Hello.\nEmotion: happy", new[] { "\n", "Mira:" }), "happy");
-        CacheResult(EmotionMetadata.ExtractHint("Hello.\nMira: Bye.\nEmotion: sad", new[] { "\n", "Mira:" }), "");
-        CacheResult(EmotionMetadata.ExtractHint("Hello.\nEmotion: happy\nMira: Bye.\nEmotion: sad", new[] { "\n", "Mira:" }), "happy");
-        CacheResult(EmotionMetadata.ExtractHint("ASSISTANT: Hello.\nEmotion: happy", new[] { "\n", "ASSISTANT:" }), "happy");
+        Metadata("*Kay nods.* Emotion: happy *She smiles.*", "*Kay nods.*  *She smiles.*", "happy");
+        Metadata("**Emotion:** happy *Kay nods.*", "*Kay nods.*", "happy");
+        Metadata("Hello. [Emotion: sad] [Emotion: happy]", "Hello.", "happy");
+        Reply("Hello.\nEmotion: happy", "Hello.", "happy");
+        Reply("Hello.\nMira: Bye.\nEmotion: sad", "Hello.", "");
+        Reply("Hello.\nEmotion: happy\nMira: Bye.\nEmotion: sad", "Hello.", "happy");
+        Reply("ASSISTANT: Hello.\nEmotion: happy", "Hello.", "happy");
+        Reply("No abuser: just Joann: here. Ann: Bye", "No abuser: just Joann: here. ", "");
+        Reply("Hello.\r\nOther text", "Hello.", "");
+        Reply("Hello.USER: Not mine. Emotion: sad", "Hello.", "");
+        Reply("Hello.<api_user>Not mine.", "Hello.", "");
+        Reply("ASSISTANT: ", "", "");
 
         var cache = new EmotionHintCache();
         var kay = new object();
         var mira = new object();
         DateTime now = new DateTime(2026, 9, 9, 12, 0, 0, DateTimeKind.Utc);
-        cache.Set(kay, "happy", now);
+        void Set(string hint) => cache.Complete(kay, cache.Begin(kay), hint, now);
+        Set("happy");
         CacheResult(cache.Take(mira, now), "");
         CacheResult(cache.Take(kay, now), "happy");
         CacheResult(cache.Take(kay, now), "");
-        cache.Set(kay, "sad", now);
-        cache.Set(kay, "", now);
+        Set("sad");
+        Set("");
         CacheResult(cache.Take(kay, now), "");
-        cache.Set(kay, "sad", now);
-        cache.Set(kay, "happy", now);
+        Set("sad");
+        Set("happy");
         CacheResult(cache.Take(kay, now), "happy");
-        cache.Set(kay, "happy", now);
+        Set("happy");
         CacheResult(cache.Take(kay, now.AddMinutes(4)), "");
+        var old = cache.Begin(kay);
+        var current = cache.Begin(kay);
+        Check(!cache.IsCurrent(kay, old) && cache.IsCurrent(kay, current));
+        CacheResult(cache.Take(kay, now), "");
+        cache.Complete(kay, current, "happy", now);
+        cache.Complete(kay, old, "sad", now);
+        CacheResult(cache.Take(kay, now), "happy");
+        var invalidated = cache.Begin(kay);
+        cache.Clear();
+        Check(!cache.IsCurrent(kay, invalidated));
+        cache.Complete(kay, invalidated, "sad", now);
+        CacheResult(cache.Take(kay, now), "");
 
         // Production no longer runs the legacy actor/formatting classifier.
         // Every nonempty reply passes cosmetic cleanup without semantic tests.
@@ -151,6 +174,16 @@ internal static class Program
         Clean("Hello there.", "Hello there.");
         Clean("Kay: - - ", "");
         Clean("**Kay:** *Kay smiles.*", "*Kay smiles.*");
+        Clean(" - ** — Kay: – ** - *Kay smiles.*", "*Kay smiles.*");
+        Clean("*Kay:", "*Kay:");
+        Clean("Kay: -5 degrees.", "-5 degrees.");
+        Check(DialogueTextCleanup.History("Kay: - ** — ** - *Hi.*") == "Kay: *Hi.*");
+        Check(DialogueTextCleanup.History("Kay: -5 degrees.") == "Kay: -5 degrees.");
+        Check(DialogueTextCleanup.Display("**Kay:** *Kay smiles.*") == "**Kay:** *Kay smiles.*");
+        Check(DialogueTextCleanup.History("Kay: ** ** *Kay smiles.*") == "Kay: *Kay smiles.*");
+        Check(DialogueTextCleanup.History("**Kay:** *Kay smiles.*") == "**Kay:** *Kay smiles.*");
+        Check(DialogueTextCleanup.Display("Kay: - - *A.* *B.* Hi!") == "Kay: *A. B.* Hi!");
+        Check(DialogueTextCleanup.History("- *A.*\r\nKay: — Hi!") == "*A.*\r\nKay: Hi!");
         Clean("**Kay: *Kay smiles.*", "**Kay: *Kay smiles.*");
         Clean("Kay: Emotion: happy", "Emotion: happy"); // Metadata handled separately.
         Clean("", "");
@@ -225,6 +258,23 @@ internal static class Program
         InvalidStream(chunk + "event: error\n\ndata: [DONE]");
         InvalidStream(chunk + "data: {\"choices\":[{\"finish_reason\":\"error\"}]}\n\n");
         InvalidStream("data: [DONE]");
+        Check(NovelAIChatStream.Read("\uFEFF" + chunk + "data:[DONE]").Text == "hello");
+        Check(NovelAIChatStream.Read(chunk + "data: {\"choices\":[{\"delta\":{\"content\":null},\"finish_reason\":\"stop\"}]}").Text == "hello");
+        InvalidStream(chunk + "data: {\"choices\":[{\"delta\":{\"content\":true}}]}\n\ndata:[DONE]");
+        InvalidStream(chunk + "data: {\"choices\":[{\"error\":{\"message\":\"private\"}}]}\n\ndata: [DONE]");
+        InvalidStream(chunk + "data: {\"choices\":[{\"delta\":{\"error\":\"private\"}}]}\n\ndata: [DONE]");
+        InvalidStream(chunk + "data: {\"choices\":[{\"finish_reason\":\"ERROR\"}]}\n\n");
+        InvalidStream(chunk + "data: {\"choices\":[null]}\n\ndata:[DONE]");
+        Check(NovelAIChatStream.ReadCompletion("{\"choices\":[{\"text\":\" test \"}]}") == " test ");
+        Check(NovelAIChatStream.ReadCompletion("{\"choices\":[{\"message\":{\"content\":\"hello\"}}]}") == "hello");
+        foreach (var body in new[] { "", "[]", "{}", "{\"choices\":[]}", "{\"choices\":[null]}",
+            "{\"choices\":[{\"text\":\"private\",\"finish_reason\":\"error\"}]}",
+            "{\"error\":\"private\",\"choices\":[{\"text\":\"partial\"}]}" })
+        {
+            try { NovelAIChatStream.ReadCompletion(body); }
+            catch (System.IO.InvalidDataException ex) when (!ex.Message.Contains("private")) { Passed++; continue; }
+            throw new Exception("Accepted a damaged text completion.");
+        }
         // The inputs mirror the game's order. Help belongs in its existing
         // instruction slots, including when the last assistant text is a prefill.
         var history = new List<NovelAIPrompt.Message> {
@@ -247,7 +297,81 @@ internal static class Program
         Check(summary.Count == 2 && summary[0].content.Contains("root ::=") && summary[0].content.EndsWith(instruction));
         Check(summary[1].content == prefill && NovelAIPrompt.BuildCompletionPrompt(summary).EndsWith(prefill));
         Check(!summary[0].content.Contains(close));
+        RequestChecks();
         Console.WriteLine($"Passed {Passed} dialogue, metadata and API regression checks.");
+    }
+
+    private static void Reply(string input, string expected, string expectedHint)
+    {
+        string output = DialogueTextCleanup.Completion(input, new[] { "\n", "Mira:", "Ann:", "<api_user>" },
+            false, false, true, out var hint);
+        if (output != expected || hint != expectedHint)
+            throw new Exception($"Reply check {Passed + 1} failed: '{output}', hint='{hint}'");
+        Passed++;
+    }
+
+    private static void RequestChecks()
+    {
+        Check(NovelAIRequestPolicy.ShouldMigrateKey(true, "", "legacy"));
+        Check(!NovelAIRequestPolicy.ShouldMigrateKey(true, "", " sk-or-v1-example"));
+        Check(!NovelAIRequestPolicy.ShouldMigrateKey(true, "existing", "legacy"));
+        Check(!NovelAIRequestPolicy.ShouldMigrateKey(false, "", "legacy"));
+        Check(!NovelAIRequestPolicy.ShouldMigrateKey(true, "", null));
+        Check(NovelAIRequestPolicy.IsUsableToken("example-token_123="));
+        Check(!NovelAIRequestPolicy.IsUsableToken("sk-or-foreign"));
+        Check(!NovelAIRequestPolicy.IsUsableToken("invalid\r\ncredential"));
+        Check(!NovelAIRequestPolicy.IsUsableToken("two words"));
+        Check(NovelAIRequestPolicy.TopP(float.NaN) == 1 && NovelAIRequestPolicy.TopP(1.1f) == 1);
+        Check(NovelAIRequestPolicy.TopP(0.6f) == 0.6f);
+        Check(NovelAIRequestPolicy.Temperature(float.PositiveInfinity) == 0.3f);
+        Check(NovelAIRequestPolicy.Temperature(0) == 0.1f);
+        var now = DateTimeOffset.UtcNow;
+        Check(NovelAIRequestPolicy.BackoffSeconds("0", now, 2) == 4);
+        Check(NovelAIRequestPolicy.BackoffSeconds(now.AddSeconds(-5).ToString("r"), now, 1) == 2);
+        Check(NovelAIRequestPolicy.BackoffSeconds(" 75 ", now, 1) == 75);
+        var stops = NovelAIRequestPolicy.ServerStops(new[] { "", null, "\n", ".", "a", "a", new string('z',257),
+            "b","c","d","e" }, true);
+        Check(string.Join("|", stops) == ".|!|?|\n|a|b|c|d");
+        Check(DialogueTextCleanup.Completion("news! And more.", stops, true, false, false, out _) == "news");
+        Check(DialogueTextCleanup.Completion("a loaf! And more.", Array.Empty<string>(), true, false, false, out _) == "a loaf");
+        var msgs = new List<NovelAIPrompt.Message> {
+            new() {role="user", content="Conversation:\n\nQuestion: Which one of these expressions would Kay have in this excerpt?"}
+        };
+        Check(NovelAIRequestPolicy.IsExpressionRequest(msgs));
+        msgs[0].content += "\n\nQuestion: Should she move?";
+        Check(!NovelAIRequestPolicy.IsExpressionRequest(msgs));
+        Check(DialogueTextCleanup.Completion("Emotion: happy", Array.Empty<string>(), false, true, false, out _) == "Emotion: happy");
+        const string json = "{\"messages\":[{\"role\":\"user\",\"content\":\"\\\"role\\\": test\"}]}";
+        Check(NovelAIRequestPolicy.CountRoles(json) == 1);
+        Check(ReferenceEquals(json, NovelAIRequestPolicy.AddFrequencyPenalty(json, 0)));
+        Check(ReferenceEquals(json, NovelAIRequestPolicy.AddFrequencyPenalty(json, float.NaN)));
+        var culture = System.Globalization.CultureInfo.CurrentCulture;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("fr-FR");
+            Check(NovelAIRequestPolicy.AddFrequencyPenalty(json, 0.4f) == json[..^1] + ",\"frequency_penalty\":0.4}");
+        }
+        finally { System.Globalization.CultureInfo.CurrentCulture = culture; }
+        string prompt = new string('x', 50000) + "\t\r\n!";
+        Check(ReferenceEquals(prompt, NovelAIPrompt.SanitizeContent(prompt)));
+        Check(NovelAIPrompt.SanitizeContent("a\0b\r\n\t\0c") == "ab\r\n\tc");
+        using var gate = new SemaphoreSlim(0, 1);
+        var old = new RequestSession();
+        var waiting = old.Enter(gate);
+        var cooling = old.Delay(60000);
+        old.Invalidate();
+        foreach (var task in new[] { waiting, cooling, old.Enter(gate), old.Delay(1) })
+        {
+            try { task.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult(); }
+            catch (InvalidOperationException e) when (e.Message.Contains("settings changed")) { Passed++; continue; }
+            throw new Exception("Stale request was not cancelled.");
+        }
+        gate.Release();
+        var fresh = new RequestSession();
+        fresh.Enter(gate).WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+        Check(gate.CurrentCount == 0);
+        gate.Release();
+        fresh.Invalidate();
     }
 
     private static void InvalidStream(string data)

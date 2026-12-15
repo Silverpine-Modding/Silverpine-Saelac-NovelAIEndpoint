@@ -4,7 +4,15 @@ Silverpine BepInEx mod that adds NovelAI as a hosted text-generation endpoint, i
 
 Created by **Saelac and ChatGPT**.
 
-**Current version:** 1.2.16
+**Current version:** 1.2.17
+
+## 1.2.17 changes
+
+- The current-model label shows the configured NovelAI model in hosted mode. The OpenRouter quick setup wizard is not a NovelAI credential editor. The plugin keeps Silverpine's native OpenRouter URL and key separate from its own requests. Silverpine's SimpleEncryption format is reversible: treat the encrypted configuration as sensitive.
+- Changing provider, key or model cancels queued requests and cooldown waits for the previous selection. Requests already sent can finish at the provider, but their results are discarded when the selection changes. Queued NPC turns also check for a closed conversation or a superseding turn before sending. Background utility calls remain independent of the dialogue box.
+- Network waits use Unity's completion callback. The default cooldown remains one second after completion. A rate-limit deadline more than 60 seconds away rejects new work locally instead of holding the queue for the full interval; the plugin does not resend early.
+- Chat and text completions reject explicit errors even alongside partial text. HTTP errors no longer include response bodies. This does not disable Silverpine's own dialogue logs or third-party prompt loggers.
+- Preserves literal continuation prefixes, single action markers and negative numbers. Filters mixed dash/empty-action prefixes and avoids treating a name inside a longer word as a local speaker stop. Late emotion hints cannot replace a newer turn's hint. No additional generation attempts or changes to the game's token budgets.
 
 ## Emotion metadata
 
@@ -12,7 +20,7 @@ Explicit `Emotion: happy`-style annotations are separated from generated dialogu
 
 For dialogue, a short emotion hint from the accepted response is retained only in memory outside the game's save structures. It belongs to that NPC, is consumed by their next matching expression-selection question, expires after three minutes, and is cleared when a new dialogue generation starts. Labels beyond another speaker/role boundary do not supply a hint. The expression model still chooses among available sprites using the actual excerpt; the hint does not force a selection. This does not establish that hints improve expression accuracy.
 
-Old saved memories are not rewritten on disk. Their emotion labels are stripped from copied prompt context and when shown in the dialogue box. Raw API diagnostics may still contain metadata. Other providers' behavior is unchanged when NovelAI is not selected.
+Old saved memories are not rewritten on disk. Their emotion labels are stripped from copied prompt context and when shown in NPC dialogue. Other providers' behavior is unchanged when NovelAI is not selected.
 
 ## Dialogue turn guidance
 
@@ -43,5 +51,7 @@ The project targets `netstandard2.1` and requires the local Silverpine managed a
 `dotnet build -c Release` builds and installs the plugin into this workspace's BepInEx folder. Use `-p:SkipPluginInstall=true` for a build-only check. Restart Silverpine to load a newly installed build.
 
 Run the isolated cleanup, metadata, prompt-policy and legacy validator regression checks with `dotnet run --project tests/DialogueGuard.Tests.csproj -c Release` (requires .NET 9). The legacy validator tests do not imply that runtime quality validation is enabled.
+
+The optional tests/RuntimeChecks project targets .NET Framework 4.8 and is intended for a separate process using the game's embedded Mono runtime. Build the Release plugin with installation skipped, then build RuntimeChecks in Release. Pass the game root to the checks executable from a Mono host configured to load the game and BepInEx assemblies. It verifies patch targets, Silverpine's prompt conversion and serialization, and (when installed) Dialogue Reply Retry diagnostic hooks. It does not launch a game or make network calls.
 
 The opt-in `tests/LiveRoleplayProbe` project makes real, paid/allowance-consuming NovelAI requests using entirely synthetic Silverpine-style scenarios. Its optional `reinforced` argument retains an older, stricter experimental prompt overlay for comparison; it is not the installed reactive-participant policy.

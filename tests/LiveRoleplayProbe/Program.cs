@@ -184,8 +184,7 @@ internal static class Program
                 string stream = await response.Content.ReadAsStringAsync();
                 (string raw, string finish) = ReadStream(stream);
                 timer.Stop();
-                string emotionHint = EmotionMetadata.ExtractHint(raw, Stops());
-                string stopped = ApplyLocalStops(EmotionMetadata.Strip(raw));
+                string stopped = DialogueTextCleanup.Completion(raw, Stops(), false, false, true, out string emotionHint);
                 string returned = DialogueTextCleanup.Clean(stopped, Active);
                 string failure = string.IsNullOrWhiteSpace(returned) ? "empty response" : "";
                 attempts.Add(new Attempt(1, finish, Math.Round(timer.Elapsed.TotalSeconds, 3),
@@ -295,19 +294,6 @@ internal static class Program
 
 
     private static string[] Stops() => ["\n", "<api_user>", "<api_assistant>", "USER:", "ASSISTANT:", "SYSTEM:", .. Others.Select(name => name + ":")];
-
-    private static string ApplyLocalStops(string output)
-    {
-        string trimmed = output.TrimStart();
-        if (trimmed.StartsWith("ASSISTANT:", StringComparison.OrdinalIgnoreCase)) output = trimmed[10..].TrimStart();
-        int stopAt = output.Length;
-        foreach (string stop in Stops())
-        {
-            int index = output.IndexOf(stop, StringComparison.OrdinalIgnoreCase);
-            if (index >= 0) stopAt = Math.Min(stopAt, index);
-        }
-        return output[..stopAt];
-    }
 
     private static (string text, string finish) ReadStream(string stream)
     {

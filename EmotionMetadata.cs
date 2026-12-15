@@ -1,7 +1,7 @@
 using System;
-using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace NovelAIEndpoint;
@@ -21,17 +21,15 @@ internal static class EmotionMetadata
     internal static string Strip(string text, out string hint)
     {
         hint = "";
-        if (string.IsNullOrEmpty(text)) return text ?? "";
-        MatchCollection matches = Label.Matches(text);
-        if (matches.Count == 0) return text;
-        string result = text;
-        // Reverse order preserves source indices. The final label, rather
-        // than one from earlier in a response, supplies the optional hint.
-        for (int index = matches.Count - 1; index >= 0; index--)
+        if (!MayContain(text)) return text ?? "";
+        Match match = Label.Match(text);
+        if (!match.Success) return text;
+        var clean = new StringBuilder(text.Length);
+        int cursor = 0;
+        // Use original source indices and copy each surviving slice once.
+        for (; match.Success; match = match.NextMatch())
         {
-            Match match = matches[index];
-            if (index == matches.Count - 1)
-                hint = match.Groups["value"].Value.Trim();
+            hint = match.Groups["value"].Value.Trim();
             int start = match.Index;
             int end = match.Index + match.Length;
             string colonStars = match.Groups["colonStars"].Value;
@@ -56,11 +54,12 @@ internal static class EmotionMetadata
                 int stars = left;
                 while (stars > 0 && text[stars - 1] == '*') stars--;
                 int starCount = left - stars;
-                if (starCount > 0 && starCount <= 2)
+                if (starCount > 0 && starCount <= 2 && stars >= cursor &&
+                    (stars == 0 || char.IsWhiteSpace(text[stars - 1]) || text[stars - 1] == ':'))
                 {
                     // **Emotion:** happy already consumed the label's close.
-                    bool closedAtColon = match.Value.IndexOf('*') >= 0;
-                    bool closedAtEnd = right + starCount <= text.Length &&
+                    bool closedAtColon = colonStars.Length == starCount;
+                    bool closedAtEnd = !closedAtColon && right + starCount <= text.Length &&
                         text.Substring(right, starCount) == new string('*', starCount);
                     if (closedAtColon || closedAtEnd)
                     {
@@ -73,9 +72,10 @@ internal static class EmotionMetadata
             if (end < text.Length && text[end] == '.') end++;
             while (start > 0 && (text[start - 1] == ' ' || text[start - 1] == '\t') &&
                 (end == text.Length || "\r\n\"')]}*".IndexOf(text[end]) >= 0)) start--;
-            result = result.Remove(start, end - start);
+            if (start > cursor) clean.Append(text, cursor, start - cursor);
+            cursor = end;
         }
-        result = result.Trim();
+        string result = clean.Append(text, cursor, text.Length - cursor).ToString().Trim();
         if (!result.Any(char.IsLetterOrDigit)) result = "";
         // Metadata is untrusted. Only a short plain phrase may enter the
         // separate expression prompt; never pass markup/instructions through.
@@ -83,23 +83,9 @@ internal static class EmotionMetadata
         return result;
     }
 
-    internal static string ExtractHint(string text, IEnumerable<string> roleBoundaries)
-    {
-        text = text ?? "";
-        string trimmed = text.TrimStart();
-        if (trimmed.StartsWith("ASSISTANT:", StringComparison.OrdinalIgnoreCase)) text = trimmed.Substring(10).TrimStart();
-        int end = text.Length;
-        // Newlines may separate a valid metadata annotation from its reply;
-        // other-role boundaries must not let a foreign character donate a hint.
-        foreach (string boundary in roleBoundaries ?? Array.Empty<string>())
-        {
-            if (string.IsNullOrWhiteSpace(boundary)) continue;
-            int index = text.IndexOf(boundary, StringComparison.OrdinalIgnoreCase);
-            if (index >= 0) end = Math.Min(end, index);
-        }
-        Strip(text.Substring(0, end), out string hint);
-        return hint;
-    }
+    internal static bool MayContain(string text) => !string.IsNullOrEmpty(text) &&
+        text.IndexOf(':') >= 0 && text.IndexOf("emotion", StringComparison.OrdinalIgnoreCase) >= 0;
+
 }
 
 // Ephemeral, per-owner and consumed once. No save serialization and no static
@@ -111,18 +97,41 @@ internal sealed class EmotionHintCache
         internal string Hint = "";
         internal DateTime CreatedUtc;
     }
-    private readonly ConditionalWeakTable<object, Entry> entries = new();
+    private ConditionalWeakTable<object, Entry> entries = new();
     private readonly object gate = new();
 
-    internal void Set(object owner, string hint, DateTime now)
+    internal void Clear()
     {
-        if (owner == null) return;
+        lock (gate) entries = new ConditionalWeakTable<object, Entry>();
+    }
+
+    // An old queued reply must not overwrite a newer turn's hint for the
+    // same NPC, even if the earlier request completes after a manual retry.
+    internal object Begin(object owner)
+    {
         lock (gate)
         {
             entries.Remove(owner);
-            if (!string.IsNullOrWhiteSpace(hint))
-                entries.Add(owner, new Entry { Hint = hint, CreatedUtc = now });
+            var turn = new Entry();
+            entries.Add(owner, turn);
+            return turn;
         }
+    }
+
+    internal void Complete(object owner, object turn, string hint, DateTime now)
+    {
+        lock (gate)
+        {
+            if (!entries.TryGetValue(owner, out var entry) || !ReferenceEquals(entry, turn)) return;
+            if (string.IsNullOrWhiteSpace(hint)) { entries.Remove(owner); return; }
+            entry.Hint = hint;
+            entry.CreatedUtc = now;
+        }
+    }
+
+    internal bool IsCurrent(object owner, object turn)
+    {
+        lock (gate) return entries.TryGetValue(owner, out var entry) && ReferenceEquals(entry, turn);
     }
 
     internal string Take(object owner, DateTime now)
@@ -130,7 +139,7 @@ internal sealed class EmotionHintCache
         if (owner == null) return "";
         lock (gate)
         {
-            if (!entries.TryGetValue(owner, out var entry) || entry == null) return "";
+            if (!entries.TryGetValue(owner, out var entry) || entry.Hint.Length == 0) return "";
             entries.Remove(owner);
             return now >= entry.CreatedUtc && now - entry.CreatedUtc <= TimeSpan.FromMinutes(3)
                 ? entry.Hint : "";

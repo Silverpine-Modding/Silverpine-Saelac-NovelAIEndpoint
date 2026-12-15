@@ -1,28 +1,35 @@
+#nullable enable annotations
 using System;
 using System.Collections.Generic;
-using System.Linq;
 
 namespace NovelAIEndpoint;
 
 internal static class DialogueTurnPolicy
 {
-    internal static string Build(string activeSpeaker, IEnumerable<string> conversationNpcs)
+    internal static string Build(string activeSpeaker, IEnumerable<string>? conversationNpcs)
     {
         string active = string.IsNullOrWhiteSpace(activeSpeaker) ? "the active NPC" : activeSpeaker.Trim();
-        string[] participants = (conversationNpcs ?? Array.Empty<string>())
-            .Concat(string.IsNullOrWhiteSpace(activeSpeaker) ? Array.Empty<string>() : new[] { active })
-            .Where(name => !string.IsNullOrWhiteSpace(name)).Select(name => name.Trim())
-            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        string[] others = participants.Where(name => !name.Equals(active, StringComparison.OrdinalIgnoreCase)).ToArray();
+        List<string>? names = null;
+        foreach (string name in conversationNpcs ?? Array.Empty<string>())
+        {
+            string? candidate = name?.Trim();
+            if (string.IsNullOrEmpty(candidate) || candidate.Equals(active, StringComparison.OrdinalIgnoreCase)) continue;
+            names ??= new List<string>();
+            bool duplicate = false;
+            foreach (var other in names)
+                if (other.Equals(candidate, StringComparison.OrdinalIgnoreCase)) { duplicate = true; break; }
+            if (!duplicate) names.Add(candidate);
+        }
+        int count = names?.Count ?? 0;
         string roster = "\nGenerate only " + active + "'s contribution to this turn.\nOther conversation participants: " +
-            (others.Length == 0 ? "none established" : string.Join(", ", others) +
-                (others.Length == 1 ? " (not a speaker for this generated turn)" : " (not speakers for this generated turn)")) +
+            (count == 0 ? "none established" : string.Join(", ", names!) +
+                (count == 1 ? " (not a speaker for this generated turn)" : " (not speakers for this generated turn)")) +
             ".\nThese are the current conversation NPCs, not all nearby or known NPCs. ";
         // Demonstrate the tested structure using only actual conversation NPCs.
         // No synthetic names, genders, occupations or extra participants.
-        string example = others.Length == 0
+        string example = count == 0
             ? "*" + active + " looks up and nods in greeting.* Hello there. "
-            : "*" + active + " gestures toward " + others[0] + ", who nods in greeting.* This is " + others[0] + ". ";
+            : "*" + active + " gestures toward " + names![0] + ", who nods in greeting.* This is " + names[0] + ". ";
         return "CURRENT TURN: Write " + active + "'s turn, without a speaker label. " + roster +
             "Keep the response centered on " + active + ". Only " + active + " may speak in this response. " +
             "Every spoken word must belong to " + active + ". Other listed conversation NPCs may only " +

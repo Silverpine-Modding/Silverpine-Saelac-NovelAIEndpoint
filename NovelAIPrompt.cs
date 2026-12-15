@@ -1,3 +1,4 @@
+#nullable enable annotations
 using System;
 using System.Collections.Generic;
 using System.Text;
@@ -20,6 +21,24 @@ internal static class NovelAIPrompt
     {
         public string role = "";
         public string content = "";
+    }
+
+    // Most prompts need no changes. Allocate a copy only at the first control
+    // character that cannot be part of Silverpine's normal whitespace.
+    internal static string SanitizeContent(string content)
+    {
+        if (string.IsNullOrEmpty(content)) return "";
+        StringBuilder? clean = null;
+        for (int i = 0; i < content.Length; ++i)
+        {
+            char c = content[i];
+            if (char.IsControl(c) && c != '\r' && c != '\n' && c != '\t')
+            {
+                if (clean == null) clean = new StringBuilder(content.Length).Append(content, 0, i);
+            }
+            else clean?.Append(c);
+        }
+        return clean?.ToString() ?? content;
     }
 
     internal static void ApplyInstructions(List<Message> messages, bool isDialog,
@@ -52,7 +71,9 @@ internal static class NovelAIPrompt
 
     internal static string BuildCompletionPrompt(List<Message> messages)
     {
-        var prompt = new StringBuilder();
+        int size = 14;
+        foreach (var message in messages) size += message.role.Length + message.content.Length + 4;
+        var prompt = new StringBuilder(size);
         foreach (Message message in messages)
         {
             if (prompt.Length != 0) prompt.Append("\n\n");
